@@ -12,7 +12,7 @@
     <h5 align="center">For Windows, use <a href="https://github.com/mrpond/BlockTheSpot">BlockTheSpot</a></h5>
     <p align="center">
         <strong>Last updated:</strong> 17 December 2024<br>
-        <strong>Last tested version:</strong> 1.2.32.985
+        <strong>Last tested version:</strong> 1.2.87.415
     </p> 
 </center>
 
@@ -60,6 +60,8 @@ xcode-select --install
 `-P` Path to Spotify.app -- set custom Spotify app path  
 `-u` Block updated -- blocks automatic updates  
 `-d` Enable Developer Mode  
+`-c` Check compatibility only -- extracts xpui and validates patch markers without modifying Spotify  
+`-a` Allow untested Spotify versions -- required for versions newer than the last tested version  
 `-S` Skip Codesign -- only to be used if you have intel mac  
 `-U` Uninstall BlockTheSpot-Mac and restore original.
 

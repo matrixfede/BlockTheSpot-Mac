@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
 BLOCKTHESPOT_VERSION="1.2.32.985.g3be2709c"
+MIN_SUPPORTED_VERSION="1.2.32.985"
+LAST_TESTED_VERSION="1.2.87.415"
 
 # dependencies check
 command -v perl >/dev/null || { echo -e "\nperl was not found, exiting...\n" >&2; exit 1; }
@@ -13,18 +16,22 @@ FORCE_FLAG='false'
 HIDE_PODCASTS_FLAG='false'
 PATH_FLAG='false'
 UPDATE_FLAG='false'
-CUSTOM_APP_PATH='false'
 SKIP_CODE_SIGNATURE='false'
 DEVELOPER_MODE='false'
 UNINSTALL_FLAG='false'
+CHECK_ONLY_FLAG='false'
+ALLOW_UNTESTED_FLAG='false'
+XPUI_SKIP='false'
 
-while getopts 'UfhSPud:' flag; do
+while getopts 'UfhSP:udca' flag; do
   case "${flag}" in
   U) UNINSTALL_FLAG='true' ;;
   f) FORCE_FLAG='true' ;;
   h) HIDE_PODCASTS_FLAG='true' ;;
   S) SKIP_CODE_SIGNATURE='true' ;;
   d) DEVELOPER_MODE='true' ;;
+  c) CHECK_ONLY_FLAG='true' ;;
+  a) ALLOW_UNTESTED_FLAG='true' ;;
   P)
     APP_PATH="${OPTARG}"
     PATH_FLAG='true'
@@ -58,31 +65,27 @@ fi
 
 XPUI_PATH="${INSTALL_PATH}/Contents/Resources/Apps"
 APP_BINARY="${INSTALL_PATH}/Contents/MacOS/Spotify"
-APP_BINARY_BAK="${INSTALL_PATH}/Contents/MacOS/Spotify.bak"
 XPUI_DIR="${XPUI_PATH}/xpui"
-XPUI_BAK="${XPUI_PATH}/xpui.bak"
 XPUI_SPA="${XPUI_PATH}/xpui.spa"
 XPUI_JS="${XPUI_DIR}/xpui.js"
 XPUI_CSS="${XPUI_DIR}/xpui.css"
 VENDOR_XPUI_JS="${XPUI_DIR}/vendor~xpui.js"
 XPUI_DESKTOP_MODAL_JS="${XPUI_DIR}/xpui-desktop-modals.js"
 
-if [[ "${UNINSTALL_FLAG}" == "true" ]]; then
-  if [[ ! -f "${XPUI_BAK}" ]] || [[ ! -f "${APP_BINARY_BAK}" ]]; then
-    echo -e "Backup not found, BlockTheSpot-Mac has not been used on this installation."
-    exit
-  fi
-  echo "Backup found, restoring original..."
-  rm "${XPUI_SPA}"
-  rm "${APP_BINARY}"
-  mv "${XPUI_BAK}" "${XPUI_SPA}"
-  mv "${APP_BINARY_BAK}" "${APP_BINARY}"
-  echo -e "BlockTheSpot-Mac has been uninstalled!"
-  exit
-fi
+function read_plist_value {
+  local plist="$1"
+  local key="$2"
+
+  /usr/libexec/PlistBuddy -c "Print :${key}" "${plist}" 2>/dev/null || defaults read "${plist}" "${key}"
+}
 
 # Find client version
-CLIENT_VERSION=$(defaults read "${INSTALL_PATH}/Contents/Info.plist" CFBundleVersion)
+CLIENT_VERSION=$(read_plist_value "${INSTALL_PATH}/Contents/Info.plist" CFBundleVersion)
+CLIENT_VERSION_BASE="${CLIENT_VERSION%%.g*}"
+APP_BINARY_BAK="${INSTALL_PATH}/Contents/MacOS/Spotify.${CLIENT_VERSION_BASE}.bak"
+APP_BINARY_LEGACY_BAK="${INSTALL_PATH}/Contents/MacOS/Spotify.bak"
+XPUI_BAK="${XPUI_PATH}/xpui.${CLIENT_VERSION_BASE}.bak"
+XPUI_LEGACY_BAK="${XPUI_PATH}/xpui.bak"
 
 # Get Mac OS Architecture
 MAC_ARCH=$(uname -m)
@@ -92,6 +95,209 @@ function ver { echo "$@" | awk -F. '{ printf("%d%03d%03d%03d\n", $1,$2,$3,$4); }
 
 # Perl command
 PERL="perl -pi -w -e"
+
+function count_patch_matches {
+  perl -0777 -e '
+    my ($patch, @files) = @ARGV;
+    my $count = 0;
+    for my $file (@files) {
+      open my $fh, "<:raw", $file or die "Cannot read $file: $!\n";
+      local $/;
+      my $content = <$fh>;
+      my $matched = eval "\$content =~ $patch";
+      die "Invalid patch expression: $@\n" if $@;
+      $count += $matched || 0;
+    }
+    print "$count\n";
+  ' "$@"
+}
+
+function apply_regex_patch {
+  local name="$1"
+  local patch="$2"
+  local file="$3"
+  local required="${4:-false}"
+  local matches
+
+  if [[ ! -f "${file}" ]]; then
+    echo "${name}: missing file ${file}"
+    if [[ "${required}" == "true" ]]; then
+      echo "Required patch '${name}' is not compatible with this Spotify build."
+      exit 1
+    fi
+    return
+  fi
+
+  matches=$(count_patch_matches "${patch}" "${file}")
+  echo "${name}: ${matches} match(es)"
+  if [[ "${matches}" == "0" ]]; then
+    if [[ "${required}" == "true" ]]; then
+      echo "Required patch '${name}' is not compatible with this Spotify build."
+      exit 1
+    fi
+    return
+  fi
+
+  $PERL "${patch}" "${file}"
+}
+
+function apply_any_regex_patch {
+  local name="$1"
+  local file="$2"
+  local required="$3"
+  shift 3
+  local patch
+  local matches
+  local total_matches=0
+
+  if [[ ! -f "${file}" ]]; then
+    echo "${name}: missing file ${file}"
+    if [[ "${required}" == "true" ]]; then
+      echo "Required patch '${name}' is not compatible with this Spotify build."
+      exit 1
+    fi
+    return
+  fi
+
+  for patch in "$@"; do
+    matches=$(count_patch_matches "${patch}" "${file}")
+    if [[ "${matches}" != "0" ]]; then
+      echo "${name}: ${matches} match(es)"
+      $PERL "${patch}" "${file}"
+      total_matches=$((total_matches + matches))
+    fi
+  done
+
+  if [[ "${total_matches}" == "0" ]]; then
+    echo "${name}: 0 match(es)"
+    if [[ "${required}" == "true" ]]; then
+      echo "Required patch '${name}' is not compatible with this Spotify build."
+      exit 1
+    fi
+  fi
+}
+
+function backup_exists {
+  [[ -f "${XPUI_BAK}" && -f "${APP_BINARY_BAK}" ]] || [[ -f "${XPUI_LEGACY_BAK}" && -f "${APP_BINARY_LEGACY_BAK}" ]]
+}
+
+function check_marker {
+  local name="$1"
+  local patch="$2"
+  local file="$3"
+  local required="${4:-false}"
+  local matches
+
+  if [[ ! -f "${file}" ]]; then
+    echo "${name}: missing file ${file}"
+    [[ "${required}" == "true" ]] && return 1
+    return 0
+  fi
+
+  matches=$(count_patch_matches "${patch}" "${file}")
+  if [[ "${matches}" == "0" ]]; then
+    echo "${name}: incompatible"
+    if [[ "${required}" == "true" ]]; then
+      return 1
+    fi
+    return 0
+  else
+    echo "${name}: compatible (${matches} match(es))"
+  fi
+}
+
+function check_any_marker {
+  local name="$1"
+  local file="$2"
+  local required="$3"
+  shift 3
+  local patch
+  local matches
+  local total_matches=0
+
+  if [[ ! -f "${file}" ]]; then
+    echo "${name}: missing file ${file}"
+    [[ "${required}" == "true" ]] && return 1
+    return 0
+  fi
+
+  for patch in "$@"; do
+    matches=$(count_patch_matches "${patch}" "${file}")
+    total_matches=$((total_matches + matches))
+  done
+
+  if [[ "${total_matches}" == "0" ]]; then
+    echo "${name}: incompatible"
+    [[ "${required}" == "true" ]] && return 1
+    return 0
+  fi
+
+  echo "${name}: compatible (${total_matches} match(es))"
+}
+
+function restore_backup {
+  local xpui_backup=''
+  local binary_backup=''
+
+  if [[ -f "${XPUI_BAK}" ]]; then
+    xpui_backup="${XPUI_BAK}"
+  elif [[ -f "${XPUI_LEGACY_BAK}" ]]; then
+    xpui_backup="${XPUI_LEGACY_BAK}"
+  fi
+
+  if [[ -f "${APP_BINARY_BAK}" ]]; then
+    binary_backup="${APP_BINARY_BAK}"
+  elif [[ -f "${APP_BINARY_LEGACY_BAK}" ]]; then
+    binary_backup="${APP_BINARY_LEGACY_BAK}"
+  fi
+
+  if [[ -z "${xpui_backup}" ]] || [[ -z "${binary_backup}" ]]; then
+    echo -e "Backup not found, BlockTheSpot-Mac has not been used on this installation."
+    exit 1
+  fi
+
+  echo "Backup found, restoring original..."
+  rm -f "${XPUI_SPA}" "${APP_BINARY}"
+  mv "${xpui_backup}" "${XPUI_SPA}"
+  mv "${binary_backup}" "${APP_BINARY}"
+}
+
+function extract_xpui {
+  rm -rf "${XPUI_DIR}"
+  unzip -qq "${XPUI_SPA}" -d "${XPUI_DIR}"
+}
+
+function find_js_with_pattern {
+  local pattern="$1"
+  find "${XPUI_DIR}" -type f -name '*.js' -print0 | xargs -0 grep -l -m 1 -E "${pattern}" 2>/dev/null | head -n 1 || true
+}
+
+function discover_xpui_targets {
+  local detected
+
+  if [[ ! -f "${XPUI_JS}" ]]; then
+    detected=$(find_js_with_pattern 'adsEnabled|subscribeToAdsProductState|ADS_PREMIUM')
+    if [[ -n "${detected}" ]]; then
+      XPUI_JS="${detected}"
+    fi
+  fi
+
+  if [[ ! -f "${VENDOR_XPUI_JS}" ]]; then
+    detected=$(find_js_with_pattern 'getStackTop\(\)\.client=')
+    if [[ -n "${detected}" ]]; then
+      VENDOR_XPUI_JS="${detected}"
+    fi
+  fi
+
+  if [[ ! -f "${XPUI_CSS}" ]]; then
+    if [[ -f "${XPUI_DIR}/xpui-snapshot.css" ]]; then
+      XPUI_CSS="${XPUI_DIR}/xpui-snapshot.css"
+    else
+      XPUI_CSS="${XPUI_DIR}/blockthespot.css"
+      touch "${XPUI_CSS}"
+    fi
+  fi
+}
 
 # Ad-related regex
 AD_EMPTY_AD_BLOCK='s|adsEnabled:!0|adsEnabled:!1|'
@@ -103,6 +309,8 @@ AD_BILLBOARD='s|.(?=\?\[.{1,6}[a-zA-Z].leaderboard,)|false|'
 AD_UPSELL='s|Enables quicksilver in-app messaging modal",default:\K!.(?=})|false|s'
 AD_ADS='s#/a\Kd(?=s/v1)|/a\Kd(?=s/v2/t)|/a\Kd(?=s/v2/se)#b#gs'
 AD_SERV='s|(this\._product_state(?:_service)?=(.))|$1,$2.putOverridesValues({pairs:{ads:'\''0'\'',catalogue:'\''premium'\'',product:'\''premium'\'',type:'\''premium'\''}})|'
+AD_SERV_ADS_SUB='s|subscribeToAdsProductState\(e\)\{return this\.adsCoreConnector\.subscribeToProductState\("ads",e\)\}|subscribeToAdsProductState(e){return e({ads:"0"}),{cancel:()=>{}}}|'
+AD_SERV_PREMIUM_SUB='s|subscribeToPremiumState\(e\)\{return this\.adsCoreConnector\.subscribeToProductState\("catalogue",e\)\}|subscribeToPremiumState(e){return e({catalogue:"premium"}),{cancel:()=>{}}}|'
 AD_PATCH_1='s|\x00\K\x61(?=\x64\x2D\x6C\x6F\x67\x69\x63\x2F\x73)|\x00|'
 AD_PATCH_2='s|\x00\K\x73(?=\x6C\x6F\x74\x73\x00)|\x00|'
 AD_PATCH_3='s|\x70\x6F\x64\x63\x61\x73\x74\K\x2D\x70|\x20\x70|g'
@@ -136,6 +344,39 @@ else
   DEVELOPER_MODE_PATCH='s|\xFF\xFF\x48\xB8\x65\x76\x65.{5}\x48.{36,40}\K\xE8.{2}(?=\x00\x00)|\xB8\x03\x00|'
 fi
 
+function run_compatibility_check {
+  local failed='false'
+
+  echo "Checking patch compatibility..."
+  check_marker "xpui ad endpoints" "${AD_ADS}" "${XPUI_JS}" false || failed='true'
+  check_any_marker "xpui product state override" "${XPUI_JS}" true "${AD_SERV}" "${AD_SERV_ADS_SUB}" "${AD_SERV_PREMIUM_SUB}" || failed='true'
+  check_marker "xpui ad block flag" "${AD_EMPTY_AD_BLOCK}" "${XPUI_JS}" true || failed='true'
+  check_marker "xpui logging endpoint" "${LOG_1}" "${XPUI_JS}" false || failed='true'
+  check_marker "vendor sentry logging" "${LOG_SENTRY}" "${VENDOR_XPUI_JS}" false || failed='true'
+  check_marker "modal credits target" "${MODAL_CREDITS}" "${XPUI_DESKTOP_MODAL_JS}" false || failed='true'
+  check_marker "binary ad patch 1" "${AD_PATCH_1}" "${APP_BINARY}" false || failed='true'
+  check_marker "binary ad patch 2" "${AD_PATCH_2}" "${APP_BINARY}" false || failed='true'
+
+  if [[ "${HIDE_PODCASTS_FLAG}" == "true" ]]; then
+    check_marker "hide non-music home items" "${HIDE_PODCASTS3}" "${XPUI_JS}" false || failed='true'
+  fi
+
+  if [[ "${UPDATE_FLAG}" == "true" ]]; then
+    check_marker "block automatic updates" "${UPDATE_PATCH}" "${APP_BINARY}" false || failed='true'
+  fi
+
+  if [[ "${DEVELOPER_MODE}" == "true" ]]; then
+    check_marker "developer mode" "${DEVELOPER_MODE_PATCH}" "${APP_BINARY}" false || failed='true'
+  fi
+
+  if [[ "${failed}" == "true" ]]; then
+    echo "Compatibility check failed."
+    return 1
+  fi
+
+  echo "Compatibility check passed."
+}
+
 # Credits
 echo
 echo "************************"
@@ -147,10 +388,23 @@ echo
 echo -e "Spotify version: ${CLIENT_VERSION}"
 echo -e "BlockTheSpot-Mac version: ${BLOCKTHESPOT_VERSION}\n"
 
-if [[ $(ver "${CLIENT_VERSION}") -lt $(ver "${BLOCKTHESPOT_VERSION}") ]]; then
+if [[ "${UNINSTALL_FLAG}" == "true" ]]; then
+  restore_backup
+  echo -e "BlockTheSpot-Mac has been uninstalled!"
+  exit
+fi
+
+if [[ $(ver "${CLIENT_VERSION_BASE}") -lt $(ver "${MIN_SUPPORTED_VERSION}") ]]; then
   echo "This version of BlockTheSpot-Mac is not compatible with your Spotify version."
   echo "Please use an older version of BlockTheSpot-Mac or update Spotify."
-  exit; fi
+  exit 1
+fi
+
+if [[ $(ver "${CLIENT_VERSION_BASE}") -gt $(ver "${LAST_TESTED_VERSION}") && "${ALLOW_UNTESTED_FLAG}" == "false" && "${CHECK_ONLY_FLAG}" == "false" ]]; then
+  echo "Spotify ${CLIENT_VERSION_BASE} is newer than the last tested version (${LAST_TESTED_VERSION})."
+  echo "Run with '-c' to check compatibility, or use '-a' to allow patching an untested version."
+  exit 1
+fi
 
 if [[ "${SKIP_CODE_SIGNATURE}" == "true" ]]; then
   echo "Skipping code signature check..."
@@ -166,9 +420,19 @@ fi
 if [[ ! -f "${XPUI_SPA}" ]]; then
   echo -e "\nxpui not found!\nReinstall Spotify then try again.\nExiting...\n"
   exit
+elif [[ "${CHECK_ONLY_FLAG}" == "true" ]]; then
+  echo "Extracting xpui for compatibility check..."
+  extract_xpui
+  discover_xpui_targets
+  if ! run_compatibility_check; then
+    rm -rf "${XPUI_DIR}"
+    exit 1
+  fi
+  rm -rf "${XPUI_DIR}"
+  exit
 else
   if [[ "${FORCE_FLAG}" == "false" ]]; then
-    if [[ -f "${XPUI_BAK}" ]] || [[ -f "${APP_BINARY_BAK}" ]]; then
+    if backup_exists; then
       echo "BlockTheSpot backup found, BlockTheSpot has already been used on this install."
       echo -e "Re-run BlockTheSpot using the '-f' flag to force xpui patching.\n"
       echo "Skipping xpui patches and continuing BlockTheSpot..."
@@ -179,12 +443,10 @@ else
       cp "${APP_BINARY}" "${APP_BINARY_BAK}"
       XPUI_SKIP="false"; fi
   else
-    if [[ -f "${XPUI_BAK}" ]] || [[ -f "${APP_BINARY_BAK}" ]]; then
-      echo "Backup found, restoring original..."
-      rm "${XPUI_SPA}"
-      rm "${APP_BINARY}"
-      cp "${XPUI_BAK}" "${XPUI_SPA}"
-      cp "${APP_BINARY_BAK}" "${APP_BINARY}"
+    if backup_exists; then
+      restore_backup
+      cp "${XPUI_SPA}" "${XPUI_BAK}"
+      cp "${APP_BINARY}" "${APP_BINARY_BAK}"
       XPUI_SKIP="false"
     else
       echo "Creating backup..."
@@ -195,7 +457,8 @@ else
 # Extract xpui.spa
 if [[ "${XPUI_SKIP}" == "false" ]]; then
   echo "Extracting xpui..."
-  unzip -qq "${XPUI_SPA}" -d "${XPUI_DIR}"
+  extract_xpui
+  discover_xpui_targets
   if grep -Fq "BlockTheSpot" "${XPUI_JS}"; then
     echo -e "\nWarning: Detected BlockTheSpot patches but no backup file!"
     echo -e "Further xpui patching not allowed until Spotify is reinstalled/upgraded.\n"
@@ -203,64 +466,68 @@ if [[ "${XPUI_SKIP}" == "false" ]]; then
     XPUI_SKIP="true"
     rm "${XPUI_BAK}" 2>/dev/null
     rm -rf "${XPUI_DIR}" 2>/dev/null
-  else
-    rm "${XPUI_SPA}"; fi; fi
+  fi; fi
+
+if [[ "${XPUI_SKIP}" == "false" ]]; then
+  run_compatibility_check
+  rm "${XPUI_SPA}"
+fi
 
 echo "Applying BlockTheSpot patches..."
 
 if [[ "${XPUI_SKIP}" == "false" ]]; then
   echo "Removing ad-related content..."
-  $PERL "${AD_ADS}" "${XPUI_JS}"
-  $PERL "${AD_BILLBOARD}" "${XPUI_JS}"
-  $PERL "${AD_EMPTY_AD_BLOCK}" "${XPUI_JS}"
-  $PERL "${AD_SERV}" "${XPUI_JS}"
-  $PERL "${AD_PLAYLIST_SPONSORS}" "${XPUI_JS}"
-  $PERL "${AD_UPSELL}" "${XPUI_JS}"
-  $PERL "${AD_SPONSORS}" "${XPUI_JS}"
-  $PERL "${HPTO_ENABLED}" "${XPUI_JS}"
-  $PERL "${HPTO_PATCH}" "${XPUI_JS}"
+  apply_regex_patch "xpui ad endpoints" "${AD_ADS}" "${XPUI_JS}" false
+  apply_regex_patch "xpui billboard" "${AD_BILLBOARD}" "${XPUI_JS}" false
+  apply_regex_patch "xpui ad block flag" "${AD_EMPTY_AD_BLOCK}" "${XPUI_JS}" false
+  apply_any_regex_patch "xpui product state override" "${XPUI_JS}" true "${AD_SERV}" "${AD_SERV_ADS_SUB}" "${AD_SERV_PREMIUM_SUB}"
+  apply_regex_patch "xpui playlist sponsors" "${AD_PLAYLIST_SPONSORS}" "${XPUI_JS}" false
+  apply_regex_patch "xpui sponsors" "${AD_SPONSORS}" "${XPUI_JS}" false
+  apply_regex_patch "xpui upsell" "${AD_UPSELL}" "${XPUI_JS}" false
+  apply_regex_patch "xpui hpto enabled" "${HPTO_ENABLED}" "${XPUI_JS}" false
+  apply_regex_patch "xpui hpto patch" "${HPTO_PATCH}" "${XPUI_JS}" false
 
   echo "Patching Binary..."
-  $PERL "${AD_ADS}" "${APP_BINARY}"
-  $PERL "${AD_PATCH_1}" "${APP_BINARY}"
-  $PERL "${AD_PATCH_2}" "${APP_BINARY}"
-  $PERL "${AD_PATCH_3}" "${APP_BINARY}"
-  $PERL "${AD_PATCH_4}" "${APP_BINARY}"
-  $PERL "${AD_PATCH_5}" "${APP_BINARY}"
+  apply_regex_patch "binary ad endpoints" "${AD_ADS}" "${APP_BINARY}" false
+  apply_regex_patch "binary ad patch 1" "${AD_PATCH_1}" "${APP_BINARY}" false
+  apply_regex_patch "binary ad patch 2" "${AD_PATCH_2}" "${APP_BINARY}" false
+  apply_regex_patch "binary podcast patch 1" "${AD_PATCH_3}" "${APP_BINARY}" false
+  apply_regex_patch "binary podcast patch 2" "${AD_PATCH_4}" "${APP_BINARY}" false
+  apply_regex_patch "binary ad receiver patch" "${AD_PATCH_5}" "${APP_BINARY}" false
 
   # Remove Premium-only features
   echo "Removing premium-only features..."
-  $PERL "${HIDE_DL_QUALITY}" "${XPUI_JS}"
+  apply_regex_patch "hide download quality" "${HIDE_DL_QUALITY}" "${XPUI_JS}" false
   echo "${HIDE_DL_ICON}" >> "${XPUI_CSS}"
   echo "${HIDE_DL_MENU}" >> "${XPUI_CSS}"
   echo "${HIDE_VERY_HIGH}" >> "${XPUI_CSS}"; fi
 
 if [[ "${DEVELOPER_MODE}" == "true" ]]; then
   echo "Enabling developer mode..."
-  $PERL "${DEVELOPER_MODE_PATCH}" "${APP_BINARY}"; fi
+  apply_regex_patch "developer mode" "${DEVELOPER_MODE_PATCH}" "${APP_BINARY}" true; fi
 
 # Remove logging
 if [[ "${XPUI_SKIP}" == "false" ]]; then
   echo "Removing logging..."
-  $PERL "${LOG_1}" "${XPUI_JS}"
-  $PERL "${LOG_SENTRY}" "${VENDOR_XPUI_JS}"; fi
+  apply_regex_patch "xpui logging endpoint" "${LOG_1}" "${XPUI_JS}" false
+  apply_regex_patch "vendor sentry logging" "${LOG_SENTRY}" "${VENDOR_XPUI_JS}" false; fi
 
 # Modal credits
 if [[ "${XPUI_SKIP}" == "false" ]]; then
   echo "Adding credits..."
-  $PERL "${MODAL_CREDITS}" "${XPUI_DESKTOP_MODAL_JS}"; fi
+  apply_regex_patch "modal credits" "${MODAL_CREDITS}" "${XPUI_DESKTOP_MODAL_JS}" false; fi
 
 # Hide podcasts, episodes and audiobooks on home screen
 if [[ "${XPUI_SKIP}" == "false" ]]; then
   if [[ "${HIDE_PODCASTS_FLAG}" == "true" ]]; then
     if [[ $(ver "${CLIENT_VERSION}") -ge $(ver "1.1.98.683") ]]; then
       echo "Hiding non-music items on home screen..."
-      $PERL "${HIDE_PODCASTS3}" "${XPUI_JS}"; fi; fi; fi
+      apply_regex_patch "hide non-music home items" "${HIDE_PODCASTS3}" "${XPUI_JS}" true; fi; fi; fi
 
 # Automatic updates handling
 if [[ "${UPDATE_FLAG}" == "true" ]]; then
   echo "Blocking updates..."
-  $PERL "${UPDATE_PATCH}" "${APP_BINARY}"; fi
+  apply_regex_patch "block automatic updates" "${UPDATE_PATCH}" "${APP_BINARY}" true; fi
 
 # Zip files inside xpui folder
 if [[ "${XPUI_SKIP}" == "false" ]]; then
@@ -268,7 +535,11 @@ if [[ "${XPUI_SKIP}" == "false" ]]; then
   rm -rf "${XPUI_DIR}"; fi
 
 # Sign APP_BINARY
-echo "Signing Spotify..."
-codesign -f --deep -s - "${APP_PATH}" 2>/dev/null;
+if [[ "${SKIP_CODE_SIGNATURE}" == "true" ]]; then
+  echo "Skipping Spotify signing..."
+else
+  echo "Signing Spotify..."
+  codesign -f --deep -s - "${INSTALL_PATH}" 2>/dev/null
+fi
 
 echo -e "BlockTheSpot finished patching!\n"
