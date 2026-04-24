@@ -1,4 +1,14 @@
-## I'm busy with life and other projects. I don't get enough free time to commit to this project anymore. For now, I will archive this project until further notice. To keep using this, please try to use the last tested version and stay in that version with the block updates option. If you are interested in maintaining this project, please contact me on Discord. Thanks for sticking with this project.
+## Fork status
+
+This fork adds compatibility checks and patch support tested with Spotify for macOS 1.2.87.415 arm64.
+
+The original project is archived and read-only. This fork keeps the original script structure while adding support for newer Spotify builds that use `xpui-snapshot.js` instead of the older `xpui.js` layout.
+
+---
+
+## Original project status
+
+I'm busy with life and other projects. I don't get enough free time to commit to this project anymore. For now, I will archive this project until further notice. To keep using this, please try to use the last tested version and stay in that version with the block updates option. If you are interested in maintaining this project, please contact me on Discord. Thanks for sticking with this project.
 
 
 <p align="center">        
@@ -37,7 +47,7 @@
 - Run The following command in Terminal:
 
 ```
-bash <(curl -sSL https://raw.githubusercontent.com/Nuzair46/BlockTheSpot-Mac/main/install.sh)
+bash <(curl -sSL https://raw.githubusercontent.com/matrixfede/BlockTheSpot-Mac/spotify-1.2.87-compatibility/install.sh)
 ```
 
 #### Note:
@@ -69,7 +79,7 @@ Use any combination of flags.
 The following example clears app cache, adds experimental features, leaves new UI enabled and blocks updates:
 
 ```
-bash <(curl -sSL https://raw.githubusercontent.com/Nuzair46/BlockTheSpot-Mac/main/install.sh) -hu
+bash <(curl -sSL https://raw.githubusercontent.com/matrixfede/BlockTheSpot-Mac/spotify-1.2.87-compatibility/install.sh) -hu
 ```
 
 ### Uninstall:
@@ -78,7 +88,7 @@ bash <(curl -sSL https://raw.githubusercontent.com/Nuzair46/BlockTheSpot-Mac/mai
 - Run The following command in Terminal:
 
 ```
-bash <(curl -sSL https://raw.githubusercontent.com/Nuzair46/BlockTheSpot-Mac/main/install.sh) -U
+bash <(curl -sSL https://raw.githubusercontent.com/matrixfede/BlockTheSpot-Mac/spotify-1.2.87-compatibility/install.sh) -U
 ```
 
 or
